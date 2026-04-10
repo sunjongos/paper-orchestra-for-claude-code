@@ -1021,85 +1021,214 @@ STYLES = {
 
 ### Step 5-B: HTML 문서 생성
 
+**중요**: HTML 출력에는 반드시 완전한 References 섹션이 포함되어야 한다.
+bibliography.bib를 직접 파싱하여 번호 매기기 참고문헌 목록을 생성한다.
+
 ```bash
+# pandoc이 있으면 citeproc으로 렌더링 (references 자동 포함)
 if command -v pandoc &>/dev/null; then
     pandoc "$PAPER_DIR/draft_en.md" \
         --standalone \
         --toc --toc-depth=3 \
         --bibliography="$PAPER_DIR/references/bibliography.bib" \
         --citeproc \
-        --css="$HOME/.claude/skills/paper-orchestra/assets/paper.css" \
         --embed-resources \
-        -o "$PAPER_DIR/output/paper_en.html"
-else
-    # Python 직접 생성
-    pip install markdown2 -q 2>/dev/null
-    python3 - <<'PYEOF'
-import markdown2, base64, re, os
+        -o "$PAPER_DIR/output/paper_en.html" && echo "pandoc HTML OK"
+fi
+```
 
-md_content = open("$PAPER_DIR/draft_en.md").read()
+pandoc 성공 여부와 무관하게, Python으로 완전한 독립 실행 HTML을 항상 생성한다.
+(pandoc 없는 환경, Windows, CI 등에서도 동작해야 하기 때문이다)
 
-# 그림 base64 인코딩 (독립 실행 HTML)
-def embed_images(content):
+```python
+# Python 완전 독립 HTML 생성 — bibliography.bib 파싱 포함
+# $PAPER_DIR, $PAPER_TITLE, $LANG 변수는 이전 단계에서 설정된 값을 사용
+
+import base64, os, re
+
+PAPER_DIR  = "$PAPER_DIR"
+BIB_PATH   = f"{PAPER_DIR}/references/bibliography.bib"
+DRAFT_PATH = f"{PAPER_DIR}/draft_en.md"
+OUT_PATH   = f"{PAPER_DIR}/output/paper_en.html"
+TITLE      = "$PAPER_TITLE"
+
+# ── 1. .bib 파일 파싱 → 번호 있는 References 섹션 HTML 생성 ──────────
+def parse_bib(bib_path):
+    """Parse .bib → list of dicts with title/authors/year/venue"""
+    refs = []
+    if not os.path.exists(bib_path):
+        return refs
+    with open(bib_path, encoding='utf-8') as f:
+        content = f.read()
+    entries = re.split(r'(?=^@)', content, flags=re.MULTILINE)
+    for entry in entries:
+        entry = entry.strip()
+        if not entry or not entry.startswith('@'):
+            continue
+        m = re.match(r'@(\w+)\{([^,]+),', entry)
+        if not m:
+            continue
+        key = m.group(2).strip()
+
+        def get_field(name):
+            pat = rf'{name}\s*=\s*[{{"](.+?)[}}"]\s*[,}}]'
+            fm = re.search(pat, entry, re.IGNORECASE | re.DOTALL)
+            if fm:
+                v = fm.group(1).strip()
+                v = re.sub(r'\\[a-zA-Z]+', '', v)
+                return v.replace('{','').replace('}','').replace('\\','').strip()
+            return ''
+
+        title   = get_field('title')
+        authors = get_field('author')
+        year    = get_field('year')
+        venue   = get_field('booktitle') or get_field('journal') or ''
+
+        # 저자 단축: "Last et al."
+        alist = [a.strip() for a in re.split(r'\s+and\s+', authors, flags=re.IGNORECASE)]
+        if len(alist) > 3:
+            short = alist[0].split(',')[0].strip() + ' et al.'
+        elif alist and authors:
+            short = ', '.join(a.split(',')[0].strip() for a in alist)
+        else:
+            short = ''
+
+        refs.append({'key': key, 'title': title,
+                     'authors': short, 'year': year, 'venue': venue})
+    return refs
+
+def build_ref_html(refs):
+    if not refs:
+        return ''
+    lines = ['<section id="references">',
+             '<h2>References</h2>',
+             '<ol class="ref-list">']
+    for i, r in enumerate(refs, 1):
+        venue = f'<em>{r["venue"]}</em>. ' if r['venue'] else ''
+        title = f'<span class="ref-title">{r["title"]}</span>' if r['title'] else '(no title)'
+        lines.append(
+            f'  <li id="ref-{r["key"]}">'
+            f'<span class="ref-num">[{i}]</span> '
+            f'{r["authors"]} ({r["year"]}). {title}. {venue}</li>'
+        )
+    lines += ['</ol>', '</section>']
+    return '\n'.join(lines)
+
+# ── 2. draft_en.md 읽기 + 그림 base64 embed ──────────────────────────
+def read_draft(path):
+    if not os.path.exists(path):
+        return ''
+    with open(path, encoding='utf-8') as f:
+        return f.read()
+
+def embed_images(content, base_dir):
     for match in re.finditer(r'!\[([^\]]*)\]\(([^)]+)\)', content):
         alt, path = match.groups()
-        png = path.replace('.pdf', '.png')
-        if os.path.exists(png):
-            b64 = base64.b64encode(open(png, 'rb').read()).decode()
-            content = content.replace(
-                f'![]({path})',
-                f'<img src="data:image/png;base64,{b64}" alt="{alt}" style="max-width:100%"/>'
-            )
+        full = os.path.join(base_dir, path)
+        png  = full.replace('.pdf', '.png')
+        for candidate in [full, png]:
+            if os.path.exists(candidate):
+                b64 = base64.b64encode(open(candidate,'rb').read()).decode()
+                content = content.replace(
+                    f'![{alt}]({path})',
+                    f'<figure><img src="data:image/png;base64,{b64}" '
+                    f'alt="{alt}" style="max-width:100%">'
+                    f'<figcaption>{alt}</figcaption></figure>'
+                )
+                break
     return content
 
-html_body = markdown2.markdown(embed_images(md_content),
-    extras=["tables", "fenced-code-blocks", "toc", "footnotes"])
+md_raw  = read_draft(DRAFT_PATH)
+refs    = parse_bib(BIB_PATH)
+ref_sec = build_ref_html(refs)
 
-# 완전한 HTML 페이지 생성 (반응형 + 프린트 최적화 CSS 포함)
-html = f"""<!DOCTYPE html>
+# markdown → html (간단 변환; pandoc 없는 환경 대비)
+try:
+    import markdown2
+    body = markdown2.markdown(
+        embed_images(md_raw, PAPER_DIR),
+        extras=["tables","fenced-code-blocks","footnotes","toc"])
+except ImportError:
+    # markdown2 없으면 헤더/단락 정도만 변환
+    body = re.sub(r'^## (.+)$', r'<h2>\1</h2>', md_raw, flags=re.MULTILINE)
+    body = re.sub(r'^# (.+)$',  r'<h1>\1</h1>', body,   flags=re.MULTILINE)
+    body = re.sub(r'\n\n+', '</p><p>', body)
+    body = f'<p>{body}</p>'
+
+# ── 3. 완전한 HTML 조립 ───────────────────────────────────────────────
+CSS = """
+:root{--bg:#fff;--text:#1a1a2e;--sec:#4a4a6a;--acc:#1B4F72;
+      --acc2:#1E8449;--brd:#e0e0f0;--hi:#EBF5FB;--th:#1B4F72}
+@media(prefers-color-scheme:dark){:root{--bg:#0d1117;--text:#e6edf3;
+  --sec:#8b949e;--acc:#58a6ff;--acc2:#3fb950;--brd:#30363d;
+  --hi:#161b22;--th:#21262d}}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:Georgia,serif;font-size:16px;line-height:1.75;
+  color:var(--text);background:var(--bg);
+  max-width:920px;margin:0 auto;padding:40px 20px 80px}
+h1{font-size:1.8rem;color:var(--acc);margin:36px 0 14px;
+  border-bottom:2px solid var(--brd);padding-bottom:6px}
+h2{font-size:1.35rem;color:var(--acc);margin:26px 0 10px}
+h3{font-size:1.1rem;color:var(--sec);margin:18px 0 8px;font-style:italic}
+p{margin:10px 0;text-align:justify}
+ul,ol{margin:10px 0 10px 22px}li{margin:5px 0}
+figure{margin:28px 0;text-align:center}
+figure img{max-width:100%;border-radius:6px;
+  box-shadow:0 2px 16px rgba(0,0,0,.1);border:1px solid var(--brd)}
+figcaption{font-size:.86rem;color:var(--sec);font-family:Arial,sans-serif;
+  margin-top:8px;max-width:820px;margin-left:auto;margin-right:auto}
+table{width:100%;border-collapse:collapse;margin:20px 0;font-size:.86rem;
+  font-family:Arial,sans-serif;border-radius:8px;overflow:hidden;
+  box-shadow:0 2px 12px rgba(0,0,0,.07)}
+th{background:var(--th);color:#fff;padding:9px 11px;text-align:center}
+td{padding:7px 11px;border-bottom:1px solid var(--brd);text-align:center}
+tr:hover td{background:var(--hi)}
+blockquote{border-left:3px solid var(--acc2);padding:10px 18px;
+  color:var(--sec);font-style:italic;margin:14px 0}
+/* ── References ── */
+#references{margin-top:48px;padding-top:22px;
+  border-top:3px solid var(--acc)}
+#references h2{font-size:1.6rem;border-bottom:none}
+.ref-list{list-style:none;padding:0;margin:0}
+.ref-list li{display:flex;gap:10px;padding:7px 0;
+  border-bottom:1px solid var(--brd);font-size:.86rem;
+  font-family:Arial,sans-serif;line-height:1.5}
+.ref-list li:last-child{border-bottom:none}
+.ref-num{color:var(--acc);font-weight:700;min-width:34px;flex-shrink:0}
+.ref-title{font-style:italic}
+.ref-list li:hover{background:var(--hi)}
+@media print{body{padding:16px}#references{page-break-before:always}}
+"""
+
+html_out = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>[논문 제목]</title>
-<style>
-body {{ font-family: 'Georgia', serif; max-width: 900px; margin: 0 auto; 
-       padding: 20px; line-height: 1.7; color: #222; }}
-h1 {{ font-size: 1.8em; text-align: center; margin-bottom: 0.3em; }}
-h2 {{ font-size: 1.4em; border-bottom: 1px solid #ccc; padding-bottom: 4px; }}
-h3 {{ font-size: 1.1em; }}
-table {{ border-collapse: collapse; width: 100%; margin: 1em 0; }}
-th, td {{ border: 1px solid #ddd; padding: 8px; text-align: left; }}
-th {{ background: #f5f5f5; }}
-img {{ max-width: 100%; height: auto; display: block; margin: 1em auto; }}
-.toc {{ background: #f9f9f9; padding: 15px; border-left: 4px solid #2B4162; }}
-@media print {{
-  body {{ max-width: none; }}
-  .toc {{ page-break-after: always; }}
-}}
-@media (prefers-color-scheme: dark) {{
-  body {{ background: #1a1a1a; color: #e0e0e0; }}
-  th {{ background: #2a2a2a; }}
-  table {{ border-color: #444; }}
-}}
-</style>
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>{TITLE}</title>
+<style>{CSS}</style>
 </head>
 <body>
-{html_body}
+{body}
+{ref_sec}
+<footer style="text-align:center;margin-top:48px;padding-top:20px;
+  border-top:1px solid var(--brd);font-size:.83rem;
+  color:var(--sec);font-family:Arial,sans-serif">
+  Generated by <strong>PaperOrchestra Ultra</strong> — 12-Agent SCI Paper Writing Skill for Claude Code<br>
+  3-Way Citation Verification · Multi-Persona Adversarial Review · 4 HITL Checkpoints
+</footer>
 </body>
 </html>"""
 
-open("$PAPER_DIR/output/paper_en.html", "w").write(html)
-print("HTML 생성 완료")
-PYEOF
-fi
+os.makedirs(os.path.dirname(OUT_PATH), exist_ok=True)
+with open(OUT_PATH, 'w', encoding='utf-8') as f:
+    f.write(html_out)
+print(f"HTML 생성 완료: {OUT_PATH}  ({len(refs)} references included)")
+```
 
 # 한국어 버전 (선택 시)
-[ -f "$PAPER_DIR/draft_ko.md" ] && pandoc "$PAPER_DIR/draft_ko.md" \
-    --standalone --toc --bibliography="$PAPER_DIR/references/bibliography.bib" \
-    --citeproc --embed-resources \
-    -o "$PAPER_DIR/output/paper_ko.html" 2>/dev/null || true
-```
+같은 Python 로직으로 `$PAPER_DIR/draft_ko.md` → `output/paper_ko.html` 생성.
+DRAFT_PATH와 OUT_PATH만 ko 버전으로 바꾸고 동일하게 실행한다.
 
 ### Step 5-C: DOCX 문서 생성
 
